@@ -23,6 +23,7 @@ class WifiDirectGroup(
     private val manager = context.getSystemService(WifiP2pManager::class.java)
     private val channel = manager?.initialize(context, context.mainLooper) { onMessage("Wi-Fi Direct 기능이 꺼졌습니다. 앱을 다시 켜 주세요.") }
     private var wanted = false
+    private var listening = false
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = refresh()
@@ -39,12 +40,13 @@ class WifiDirectGroup(
         }
     }
 
-    fun start(networkName: String, passphrase: String, band: Int) {
+    /** [frequency]가 0이면 [band] 안에서 폰이 고른다. 대역과 주파수는 함께 지정할 수 없다. */
+    fun start(networkName: String, passphrase: String, band: Int, frequency: Int) {
         wanted = true
         val config = WifiP2pConfig.Builder()
             .setNetworkName(networkName)
             .setPassphrase(passphrase)
-            .setGroupOperatingBand(band)
+            .apply { if (frequency > 0) setGroupOperatingFrequency(frequency) else setGroupOperatingBand(band) }
             .build()
         // 이전에 만든 연결이 남아 있으면 새로 만들 수 없으므로 먼저 지운다.
         remove { create(config, attemptsLeft = 3) }
@@ -53,6 +55,7 @@ class WifiDirectGroup(
     fun stop() {
         wanted = false
         main.removeCallbacksAndMessages(null)
+        if (supported) listen(false)
         remove { onChange(null) }
     }
 
@@ -87,7 +90,7 @@ class WifiDirectGroup(
         manager!!.requestGroupInfo(channel!!) { group ->
             when {
                 !wanted -> Unit
-                group != null -> onChange(group)
+                group != null -> show(group)
                 attemptsLeft > 0 -> main.postDelayed({ pollUntilReady(attemptsLeft - 1) }, 500)
                 else -> {
                     wanted = false
@@ -100,7 +103,31 @@ class WifiDirectGroup(
 
     private fun refresh() {
         if (!wanted) return
-        manager!!.requestGroupInfo(channel!!) { group -> if (wanted && group != null) onChange(group) }
+        manager!!.requestGroupInfo(channel!!) { group -> if (wanted && group != null) show(group) }
+    }
+
+    private fun show(group: WifiP2pGroup) {
+        listen(group.clientList.isEmpty())
+        onChange(group)
+    }
+
+    /**
+     * 접속한 기기가 없는 동안만, 다른 기기가 Wi-Fi Direct로 찾을 때 폰이 응답하게 한다.
+     * 응답하려면 폰이 잠깐씩 다른 주파수로 옮겨 가야 하므로 접속한 뒤에는 멈춘다.
+     */
+    private fun listen(value: Boolean) {
+        if (Build.VERSION.SDK_INT < 33 || listening == value) return
+        listening = value
+        val result = object : WifiP2pManager.ActionListener {
+            override fun onSuccess() = Unit
+            override fun onFailure(reason: Int) {
+                if (value) {
+                    listening = false
+                    onMessage("다른 기기가 이 폰을 찾게 하지 못했습니다. ${explain(reason)}")
+                }
+            }
+        }
+        if (value) manager!!.startListening(channel!!, result) else manager!!.stopListening(channel!!, result)
     }
 
     private fun remove(then: () -> Unit) {

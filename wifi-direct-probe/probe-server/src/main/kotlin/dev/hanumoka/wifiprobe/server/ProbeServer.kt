@@ -3,6 +3,7 @@ package dev.hanumoka.wifiprobe.server
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
@@ -11,13 +12,17 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.BitSet
 import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
 /**
  * PC가 보내는 시험 데이터를 받아 세는 서버다. 받은 내용은 저장하지 않는다.
  *
  * UDP: 왕복 시간 확인(PING)과 화면 한 장을 흉내 낸 묶음(FRAME)을 받는다.
- * TCP: 연결마다 명령 한 줄을 받는다. HELLO, SINK, REPORT <번호>.
+ * TCP: 연결마다 명령 한 줄을 받는다. HELLO, SINK, REPORT <번호>, REPLIES.
+ *
+ * REPLIES 연결이 열려 있는 동안 UDP 답장을 그 연결로 보낸다. 폰에 VPN이 켜져 있으면 UDP 답장이 다른 연결로
+ * 나갈 수 있지만, PC가 먼저 연 TCP 연결의 답은 들어온 길로 돌아간다.
  *
  * Android API를 쓰지 않으므로 PC에서도 그대로 실행해 시험할 수 있다.
  */
@@ -29,6 +34,7 @@ class ProbeServer(
     private val udp = DatagramSocket(null)
     private val tcp = ServerSocket()
     private val slots = Semaphore(4)
+    private val replies = AtomicReference<OutputStream?>()
     private val runs = object : LinkedHashMap<Int, RunStats>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, RunStats>) = size > 16
     }
@@ -64,6 +70,7 @@ class ProbeServer(
         val buffer = ByteArray(2048)
         val view = ByteBuffer.wrap(buffer)
         val packet = DatagramPacket(buffer, buffer.size)
+        var lastError: String? = null
         while (running) {
             try {
                 packet.length = buffer.size
@@ -73,19 +80,44 @@ class ProbeServer(
                 when (buffer[4]) {
                     PING -> {
                         buffer[4] = PONG
-                        udp.send(packet)
+                        reply(packet)
                     }
                     FRAME -> if (packet.length >= FRAME_HEADER && countFramePacket(view, now)) {
                         buffer[4] = FRAME_ACK
                         packet.length = ACK_SIZE
-                        udp.send(packet)
+                        reply(packet)
                     }
                 }
             } catch (e: IOException) {
                 if (udp.isClosed) return
-                // 접속이 끊기는 순간에는 답장을 보내지 못할 수 있다. 서버는 계속 받는다.
+                // 접속이 끊기는 순간에는 답장을 보내지 못할 수 있다. 서버는 계속 받고, 같은 이유는 한 번만 알린다.
+                if (e.message != lastError) {
+                    lastError = e.message
+                    onEvent("답장을 보내지 못했습니다: ${e.message}")
+                }
                 Thread.sleep(5)
             }
+        }
+    }
+
+    /** TCP에서는 메시지의 끝을 알 수 있게 길이 한 바이트를 앞에 붙인다. */
+    private fun reply(packet: DatagramPacket) {
+        val out = replies.get() ?: return udp.send(packet)
+        val message = ByteArray(packet.length + 1)
+        message[0] = packet.length.toByte()
+        System.arraycopy(packet.data, 0, message, 1, packet.length)
+        out.write(message)
+    }
+
+    private fun holdReplies(socket: Socket, input: InputStream) {
+        val out = socket.getOutputStream()
+        socket.soTimeout = 0
+        out.write("{\"ok\":true}\n".toByteArray())
+        replies.set(out)
+        try {
+            while (input.read() >= 0) Unit
+        } finally {
+            replies.compareAndSet(out, null)
         }
     }
 
@@ -129,6 +161,7 @@ class ProbeServer(
         socket.tcpNoDelay = true
         val input = socket.getInputStream()
         val command = readLine(input) ?: return
+        if (command == "REPLIES") return holdReplies(socket, input)
         val reply: Map<String, Any?> = when {
             command == "HELLO" -> {
                 onEvent("PC가 접속했습니다: ${socket.inetAddress.hostAddress}")
